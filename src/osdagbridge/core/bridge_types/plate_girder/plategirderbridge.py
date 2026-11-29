@@ -39,6 +39,9 @@ from osdagbridge.core.utils.codes.irc6_2017 import IRC6_2017
 from osdagbridge.core.utils.common import (
     KEY_STRUCTURE_TYPE,
     KEY_PROJECT_LOCATION,
+    KEY_WL_BASIC_WIND_SPEED,
+    KEY_WL_AVG_EXPOSED_HEIGHT,
+    KEY_WL_TERRAIN_TYPE,
     KEY_SPAN,
     KEY_CARRIAGEWAY_WIDTH,
     KEY_INCLUDE_MEDIAN,
@@ -55,6 +58,7 @@ from osdagbridge.core.utils.common import (
     KEY_MATERIAL_GIRDER_E, KEY_MATERIAL_GIRDER_G, KEY_MATERIAL_GIRDER_POISSON,
     KEY_MATERIAL_GIRDER_FY, KEY_MATERIAL_GIRDER_FU, KEY_MATERIAL_GIRDER_THERMAL,
     KEY_MATERIAL_DECK_FCK, KEY_MATERIAL_DECK_FCTM, KEY_MATERIAL_DECK_ECM,
+    KEY_MATERIAL_DECK_MODULAR,
     DEFAULT_CRASH_BARRIER_WIDTH,
     DEFAULT_RAILING_WIDTH,
     DEFAULT_GIRDER_SPACING,
@@ -87,6 +91,7 @@ from osdagbridge.core.utils.common import (
     KEY_TS_GIRDER_SPACING,
     KEY_TS_OVERALL_WIDTH,
     KEY_TS_FOOTPATH_WIDTH,
+    KEY_TS_FOOTPATH_THICKNESS,
     KEY_TS_NO_OF_FOOTPATHS,
     KEY_WC_THICKNESS,
     KEY_LL_ECCENTRICITY,
@@ -241,7 +246,6 @@ from osdagbridge.core.utils.common import (
     KEY_MP_STIFFENER_INTERMEDIATE_OUTSTAND,
     KEY_MP_STIFFENER_INTERMEDIATE_SPACING,
     KEY_MP_STIFFENER_LONGITUDINAL,
-
     )
 
 from osdagbridge.core.bridge_types.plate_girder.initial_sizing import (
@@ -370,6 +374,8 @@ class PlateGirderBridge:
         # Immutable snapshot of input_dict captured at the start of design().
         # All 3D CAD / IFC methods read from this instead of the live input_dict.
         self.output_dict: types.MappingProxyType = types.MappingProxyType({})
+        # optimisation bounds
+        self.optimisation_bounds : dict = {}
 
         # Results populated by design()
         self.grillage_geometry: GrillageGeometry | None = None
@@ -481,7 +487,7 @@ class PlateGirderBridge:
     # Design pipeline
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _resolve_optimized_bounds_to_mm(self) -> None:
+    def _resolve_optimized_bounds_to_mm(self) -> dict:
         """
         For Optimised design, per-girder dimensional keys may hold list values
         (user-supplied optimisation bounds in mm) or the string "All".
@@ -541,9 +547,11 @@ class PlateGirderBridge:
         solver = BridgeConfigurationSolver(
             carriageway_width=float(inp.get(KEY_CARRIAGEWAY_WIDTH))
         )
-
-        def _resolve_one(full_key: str, initial_sizing_mm: float) -> None:
+        optimisation_bounds = {}    # maintain a dict to store user-given optimisation bounds since they get wiped after this function
+        def _resolve_one(base_key: str, initial_sizing_mm: float, suffix: str) -> None:
+            full_key = f'{base_key}{suffix}'
             raw = inp.get(full_key)
+            optimisation_bounds[full_key] = raw     # enters user-given optimisation bounds into dict
             if isinstance(raw, list) and raw:
                 list_min = min(float(v) for v in raw)
                 list_max = max(float(v) for v in raw)
@@ -552,6 +560,13 @@ class PlateGirderBridge:
             elif isinstance(raw, str):
                 # "All" → snap initial sizing up to the next SAIL-approved thickness.
                 inp[full_key] = _snap_up_to_sail(initial_sizing_mm) / 1000.0
+                if raw=="All":
+                    optimisation_bounds[full_key] = SAIL_APPROVED_THICKNESS_VALUES
+                else:
+                    full_key = f'{base_key}.selected{suffix}'
+                    optimisation_bounds[f'{base_key}{suffix}'] = inp[full_key]
+            elif isinstance(raw, dict):
+                inp[full_key] = initial_sizing_mm
             # float mm value — left for _convert_girder_dims_mm_to_m to divide by 1000
 
         for gi in range(count):
@@ -561,11 +576,13 @@ class PlateGirderBridge:
 
             for base_key, prop_key in _DIM_KEYS:
                 initial_sizing_mm = props[prop_key] * 1e3  # m → mm
-                _resolve_one(f"{base_key}{suffix}", initial_sizing_mm)
+                _resolve_one(f"{base_key}", initial_sizing_mm, f'{suffix}')
                 # Legacy scalar (un-suffixed) key, resolved first by no-index
                 # consumers (e.g. SteelSection); use the first girder's sizing.
                 if gi == 0:
-                    _resolve_one(base_key, initial_sizing_mm)
+                    _resolve_one(base_key, initial_sizing_mm, '')
+        
+        return optimisation_bounds
 
     def _convert_girder_dims_mm_to_m(self) -> None:
         """
@@ -668,6 +685,8 @@ class PlateGirderBridge:
         bridge_logger.sub_step("Creating governing LL load case...")
         self.create_governing_ll_load_case(dataset_initial, partial_safety_factor=1.0)
 
+        self.output_dict.update(self.grillage_model.live_load_report_values())
+
         bridge_logger.sub_step("Creating braking load case...")
         self.create_braking_load_case()
 
@@ -696,7 +715,7 @@ class PlateGirderBridge:
         self.output_dict["end_diaphragm_design_results"] = self.end_diaphragm_design_results
         return self.crossbracing_design_results
 
-    def design(self) -> None:
+    def customized_design(self) -> None:
         """
         Run the full analysis/design pipeline.
         Orchestrates the 14 linear stages mapping exactly to the revised architecture.
@@ -716,9 +735,8 @@ class PlateGirderBridge:
 
         try:
             # Pre-stage: Unit conversions (must run before validation)
-            self._resolve_optimized_bounds_to_mm()
+            # self._resolve_optimized_bounds_to_mm()
             self._convert_girder_dims_mm_to_m()
-            
             # Stage 1: Input Validation
             self._run_stage("1", self._validate_inputs)
             
@@ -1367,7 +1385,7 @@ class PlateGirderBridge:
     # Dead loads — permanent loads applied after the grillage model is built
     # ─────────────────────────────────────────────────────────────────────────
 
-    def add_dead_loads(self) -> None:
+    def add_dead_loads(self, optimisation: bool = False) -> None:
         """
         Apply all permanent dead loads to the grillage model in order:
           1. Girder self weight     — line load along each longitudinal member
@@ -1449,13 +1467,13 @@ class PlateGirderBridge:
         inp = self.input_dict
 
         # ── Wind speed / terrain ─────────────────────────────────────────
-        basic_wind_speed = float(ai.get("basic_wind_speed") or 33.0)
+        basic_wind_speed = float(inp.get(KEY_WL_BASIC_WIND_SPEED) or 33.0)
         if basic_wind_speed == 0.0:
             bridge_logger.info("Wind load absent (speed=0); skipping.")
             return
 
-        height_for_pz = float(ai.get("avg_exposed_height") or 10.0)
-        terrain_raw   = str(ai.get("terrain_type") or "Plain Terrain")
+        height_for_pz = float(inp.get(KEY_WL_AVG_EXPOSED_HEIGHT) or 10.0)
+        terrain_raw   = str(inp.get(KEY_WL_TERRAIN_TYPE) or "Plain Terrain")
         terrain       = "plain" if "plain" in terrain_raw.lower() else "obstructed"
 
         # ── Exposed height components ────────────────────────────────────
@@ -2633,6 +2651,7 @@ class PlateGirderBridge:
             self._load_effects_cache        = {}
             self._lc_summary       = {}
             self._reaction_summary= {}
+            self.output_dict["load_effects_cache"] = {}
             return
         edge_dist = self.get_edge_dist()
         rh = PlateGirderAnalysisResults(
@@ -2644,6 +2663,10 @@ class PlateGirderBridge:
         ch4 = build_forces_summary(rh, self._load_effects_cache)
         self._lc_summary       = ch4["load_cases"]
         self._reaction_summary= ch4["reactions"]
+
+        # Persist the envelope cache so the strict output_dict-only resolvers
+        # (bending/shear envelope + by-load-case results tables) can read it.
+        self.output_dict["load_effects_cache"] = self._load_effects_cache
 
     def get_3d_cad_parameters(self) -> BridgeParametersDTO:
         """
@@ -2680,18 +2703,26 @@ class PlateGirderBridge:
         footpath_str   = str(self.output_dict.get(KEY_FOOTPATH,       "None")).strip()
         include_median = str(self.output_dict.get(KEY_INCLUDE_MEDIAN, "No")).strip().lower() == "yes"
 
+        # Footpath width (Additional Inputs > Typical Section) is entered in m.
+        # Falls back to the IRC 5 minimum when the key is absent.
+        _fp_w_raw = self.output_dict.get(KEY_TS_FOOTPATH_WIDTH)
+        if _fp_w_raw in (None, ""):
+            footpath_w_m = DEFAULT_FOOTPATH_WIDTH
+        else:
+            footpath_w_m = float(_fp_w_raw)
+
         if footpath_str in ("None", ""):
             footpath_config   = "NONE"
             footpath_width_mm = 0.0
             railing_width_mm  = 0.0
         elif "Both" in footpath_str:
             footpath_config   = "BOTH"
-            footpath_width_mm = DEFAULT_FOOTPATH_WIDTH * 1e3
-            railing_width_mm  = DEFAULT_RAILING_WIDTH  * 1e3
+            footpath_width_mm = footpath_w_m * 1e3
+            railing_width_mm  = DEFAULT_RAILING_WIDTH * 1e3
         else:
             footpath_config   = "LEFT"
-            footpath_width_mm = DEFAULT_FOOTPATH_WIDTH * 1e3
-            railing_width_mm  = DEFAULT_RAILING_WIDTH  * 1e3
+            footpath_width_mm = footpath_w_m * 1e3
+            railing_width_mm  = DEFAULT_RAILING_WIDTH * 1e3
 
         # geometry.carriageway_width is entered as "Each way" in UI.
         # For divided carriageway with median, CAD expects total traffic width.
@@ -2699,6 +2730,17 @@ class PlateGirderBridge:
         cw_mm = cw_m * 1e3
 
         deck_t_mm = deck_thickness_from_inputs(self.output_dict, _DEFAULT_DECK_THICKNESS_MM) * 1e3
+
+        # Footpath thickness (Additional Inputs > Typical Section), in mm.
+        # Defaults to the deck thickness, i.e. flush with the carriageway.
+        _fp_t_raw = self.output_dict.get(KEY_TS_FOOTPATH_THICKNESS)
+        if footpath_config == "NONE":
+            footpath_t_mm = 0.0
+        elif _fp_t_raw in (None, ""):
+            footpath_t_mm = deck_t_mm
+        else:
+            footpath_t_mm = float(_fp_t_raw)
+
         cross_bracing_mm = float(
             resolve_cb_value(inp, KEY_MP_CB_SPACING) or DEFAULT_CROSS_BRACING_SPACING
         ) * 1e3
@@ -2915,6 +2957,7 @@ class PlateGirderBridge:
             deck_thickness=deck_t_mm,
             footpath_config=footpath_config,
             footpath_width=footpath_width_mm,
+            footpath_thickness=footpath_t_mm,
             railing_width=railing_width_mm,
             # --- Crash barrier (defaults until additional inputs wired) ---
             barrier_type=resolved_barrier_type,
@@ -2977,18 +3020,32 @@ class PlateGirderBridge:
             # All values are read directly from output_dict with no fallbacks.
             # base_diameter      [KEY_DS_STUD_DIAMETER]             : shank diameter (mm)
             # top_diameter       [KEY_DS_STUD_HEAD_DIAMETER]        : min head diameter = 1.5 x d  [IRC 22:2015 Cl. 606.6]
-            # base_height        [KEY_DS_STUD_HEIGHT]               : stud shank height (mm)
+            # base_height        [KEY_DS_STUD_HEIGHT - HEAD_HEIGHT] : stud shank height (mm).  The UI
+            #                                                         height is the overall stud height
+            #                                                         (the validator bounds it by 4d and
+            #                                                         deck cover), so the head is carved
+            #                                                         out of it, not stacked on top.
             # top_height         [KEY_DS_STUD_HEAD_HEIGHT]          : min head height = 0.667 x d  [IS 3935:1966]
             # num_per_section    [KEY_DS_STUD_COUNT]                : studs per section
             # transverse_spacing [KEY_DS_STUD_TRANSVERSE_SPACING]   : transverse spacing (mm)
+            # pitch              [KEY_SD_SHEAR_LONGITUDINAL_SPACING]: longitudinal spacing of the
+            #                                                         stud rows, designed from the
+            #                                                         shear flow  [IRC 22:2015 Cl. 606.4]
+            #                                                         and clamped by Cl. 606.9.
+            #
+            # pitch was a literal 500 until now.  It was written that way on 05-05-2026, when the
+            # DTO was first assembled and store_design_results() did not yet publish the designed
+            # spacing; that key arrived a month later (02-06-2026) for the results dock and the CAD
+            # path was never updated.  The literal drove the geometry too, so every bridge drew its
+            # stud rows 500 mm apart whatever the design produced.
             shear_stud_params=ShearStudParamsDTO(
                 base_diameter      = float(inp[KEY_DS_STUD_DIAMETER]),
                 top_diameter       = float(inp[KEY_DS_STUD_HEAD_DIAMETER]),
-                base_height        = float(inp[KEY_DS_STUD_HEIGHT]),
+                base_height        = float(inp[KEY_DS_STUD_HEIGHT]) - float(inp[KEY_DS_STUD_HEAD_HEIGHT]),
                 top_height         = float(inp[KEY_DS_STUD_HEAD_HEIGHT]),
                 num_per_section    = int(float(inp[KEY_DS_STUD_COUNT])),
                 transverse_spacing = float(inp[KEY_DS_STUD_TRANSVERSE_SPACING]),
-                pitch=500,
+                pitch              = float(inp[KEY_SD_SHEAR_LONGITUDINAL_SPACING]),
             ),
             # --- Girder segments (single uniform segment) ---
             girder_segments=[girder_segment],
@@ -3038,6 +3095,9 @@ class PlateGirderBridge:
         # --- Footpath / railing widths (additional input may override default) ---
         if KEY_TS_FOOTPATH_WIDTH in ai:
             params.footpath_width = float(ai[KEY_TS_FOOTPATH_WIDTH]) * 1000
+        # Footpath thickness is edited in mm.
+        if ai.get(KEY_TS_FOOTPATH_THICKNESS) not in (None, ""):
+            params.footpath_thickness = float(ai[KEY_TS_FOOTPATH_THICKNESS])
         if KEY_RAILING_WIDTH in ai:
             params.railing_width = float(ai[KEY_RAILING_WIDTH]) * 1000
 
@@ -3475,18 +3535,16 @@ class PlateGirderBridge:
         out[KEY_SD_GRADE_OF_MATERIAL]       = dr["steel_grade"]
         out[KEY_SD_SECTION_TYPE]            = dr["fabrication"].title()   # "Welded" / "Rolled"
 
-        # Designation: "D × bf_top × tf_top × bf_bot × tf_bot" (overall depth D, not clear web)
-        # Built directly here from design_results plate dimensions (all in mm).
-        dw  = dr["dw_mm"]
+        # Designation: the section's own label — the IS catalogue designation for a
+        # rolled girder, else "D × bf_top × tf_top × bf_bot × tf_bot" built by
+        # SteelSection from the plate dimensions (overall depth D, not clear web).
         D   = dr["D_mm"]
         bft = dr["bf_top_mm"]
         tft = dr["tf_top_mm"]
         bfb = dr["bf_bot_mm"]
         tfb = dr["tf_bot_mm"]
         tw  = dr["tw_mm"]
-        out[KEY_SD_SECTION_DESIGNATION] = (
-            f"{D:.0f} × {bft:.0f} × {tft:.0f} × {bfb:.0f} × {tfb:.0f}"
-        )
+        out[KEY_SD_SECTION_DESIGNATION] = dr["designation"]
         out[KEY_SD_SECTION_CLASS]           = dr["section_class_governing"]
         out[KEY_SD_TOTAL_DEPTH]             = D          # mm
         out[KEY_SD_WEB_THICKNESS]           = tw         # mm
@@ -3666,6 +3724,10 @@ class PlateGirderBridge:
         out[KEY_SD_DEFL_ALLOW_LIVE]  = round(dr["defl_limit_live_mm"],  2)   # mm — allowable = L/800
         out[KEY_SD_DEFL_ALLOW_TOTAL] = round(dr["defl_limit_total_mm"], 2)   # mm — allowable = L/600
 
+        # ── Modular ratio — promote designer's short-term n = Es/Ecm to a flat key ──
+        # for the concrete material-properties table (IRC 22:2015 Cl.604.3).
+        out[KEY_MATERIAL_DECK_MODULAR] = round(float(dr["capacity_details"]["modular_ratio"]["m_short"]), 2)
+
         # In store_design_results(), replace the stiffener section (── 5. Stiffener table ──) with:
 
         grade = str(inp.get(KEY_GIRDER, ""))
@@ -3736,3 +3798,154 @@ class PlateGirderBridge:
         out[KEY_SD_WEB_TYPE] = str(
             inp.get(KEY_MP_GIRDER_WEB_TYPE) or "Thin Web with ITS"
         )
+
+# --------------------------------------------------------------------------------------------------
+    """
+    Optimisation functions for optimized design 
+    """
+
+    def optimize_girder_dimensions(self, optimisation_bounds: dict, run : int):
+        
+        from osdagbridge.core.bridge_types.plate_girder.optimiser import optimise_girder_dimensions
+        return optimise_girder_dimensions(self, optimisation_bounds, run)
+    
+    """
+    Per run optimised design analysis function.
+    Takes after most of the functions from customized design but not all
+    """          
+    def optimized_design(self, run: int) -> tuple[dict, dict]:
+        bridge_logger.analysis_start()
+
+        # Log memory at the start of every design so per-iteration growth is visible.
+        log_memory("design: START")
+        tracemalloc_mark_start()
+
+        self.memory.release()
+
+        try:
+            # Pre-stage: Unit conversions (must run before validation)
+            # self.optimisation_bounds = self._resolve_optimized_bounds_to_mm()
+            self._convert_girder_dims_mm_to_m()
+            
+            # Stage 1: Input Validation
+            self._run_stage("1", self._validate_inputs)
+            
+            # Stage 2: Bridge Layout Solving
+            self._run_stage("2", self._solve_bridge_layout)
+            
+            # Stage 3: Grillage Setup
+            self._run_stage("3", self._stage_grillage_setup)
+            
+            # Stage 4A: Dead Load Application
+            self._run_stage("4A", self.add_dead_loads)
+            
+            # Stage 4B: Live Load Application
+            self._run_stage("4B", self.add_live_loads)
+            
+            # Stage 4C: Wind Load Application
+            self._run_stage("4C", self.add_wind_loads)
+            
+            # Stage 4D: Temperature Load Application
+            self._run_stage("4D", self.add_temperature_load)
+            
+            # Stage 4E: Seismic Load Application
+            self._run_stage("4E", self.add_seismic_loads)
+            
+            # Stage 4F: Load Combination Envelope
+            self._run_stage("4F", self._stage_load_combinations)
+            
+            # Stage 4G: Structural Analysis
+            dataset = self._run_stage("4G", self._reanalyze_with_dedup)
+            dataset = self.create_envelope_load_case(dataset)
+            dataset = self._drop_moving_increment_cases(dataset)
+
+            self.memory.clear_intermediate_results()
+            self.result_data = self.grillage_model.get_result_data()
+            
+            optimised_dict, design_results = self.optimize_girder_dimensions(self.optimisation_bounds, run)
+            return optimised_dict, design_results
+            """
+            # Stage 5: Girder Design Checks
+            self._run_stage("5", self._run_dcr_checks)
+
+            # Stage 6: Deck Slab Design
+            self.deck_design_results = self._run_stage("6", self.design_deck_slab)
+            
+            """
+        except Exception as e:
+            bridge_logger.analysis_failed(str(e))
+            raise
+
+    def optimised_design_deck_slab(self, design_results: dict = {}) -> float:
+        
+        rebar_grade = str(self.input_dict[KEY_DS_REINF_MATERIAL]).strip()
+        
+        # Use already-resolved concrete props (handles custom grades).
+        fck  = self.material_props.concrete_prop.fck
+        Ecm  = self.material_props.concrete_prop.Ecm
+        fctm = self.material_props.concrete_prop.fctm
+        fy = self._lookup_material(rebar_grade, "fy")
+        Es = self._lookup_material(rebar_grade, "Es")
+
+        inp = self.input_dict.copy()
+        deck_thk = 150
+        status = False
+        while status is False and deck_thk <= 500:
+            verdict, _ = deckdesign.design_deck_slab(
+                inp, fck=fck, fctm=fctm, fy=fy, Ecm=Ecm, Es=Es,
+                design_results=design_results,
+                bf_top_mm=resolve_girder_value(self.input_dict, KEY_MP_GIRDER_TOP_FLANGE_WIDTH) * 1000.0,
+                stud_height_mm=float(self.input_dict[KEY_DS_STUD_HEIGHT]),
+                deck_thk = deck_thk,
+                optimisation=True
+            )
+            if verdict["status"] == "PASS":
+                status = True
+            else:
+                deck_thk += 25
+        
+        if status:
+            print("OPTIMISED DECK SLAB THICKNESS = ", deck_thk)
+        else:
+            print("NO OPTIMISED SOLUTION FOR DECK SLAB")
+            deck_thk = 250
+        
+        return deck_thk
+
+    def optimise_design_input_dict(self, number_of_runs: int):
+        
+        import csv
+        file_path = r"E:\Osdag\OsdagBridge\src\osdagbridge\core\bridge_types\plate_girder\pso_results.csv"
+        
+        header_row = ['Girder','Run', 'Iteration','Best_Val']
+        with open(file = file_path, mode="w", newline="", encoding="utf-8") as file:
+                        
+            writer = csv.writer(file)
+            writer.writerow(header_row)
+
+        self.optimisation_bounds = self._resolve_optimized_bounds_to_mm()
+
+        for i in range(number_of_runs):
+            optimised_dict, design_results = self.optimized_design(run = i)
+            self.input_dict.update(optimised_dict)
+            self.input_dict[KEY_TS_DECK_THICKNESS] = self.optimised_design_deck_slab(design_results)
+            self.input_dict[KEY_DESIGN_MODE] = 'Custom' # set design mode  to custom after first run is over
+            self.set_input(self.input_dict)
+        
+        
+    def design(self):
+        
+        if self.input_dict[KEY_DESIGN_MODE] == 'Optimized':
+            
+            import time
+            start_time = time.perf_counter()
+            print("                      BEGINNING OPTIMISATION")
+            
+            self.optimise_design_input_dict(number_of_runs=3)
+            
+            end_time = time.perf_counter()
+            execution_time = end_time - start_time
+            print(f"                      OPTIMISATION FINISHED IN {execution_time} seconds")
+            
+        self.input_dict[KEY_DESIGN_MODE] = 'Custom'
+        self.customized_design()
