@@ -314,6 +314,12 @@ def resolve_girder_value(source: dict, base_key: str, i: int | None = None):
     raise KeyError(base_key)
 
 
+def format_torsion_constant(value: float) -> str:
+    """Format the St. Venant torsion constant without truncating small rolled values."""
+    value = float(value)
+    return f"{value:.6f}" if value >= 1e-5 else f"{value:.3e}"
+
+
 class PlateGirderBridge:
     """Core backend for Plate Girder Bridge."""
 
@@ -749,7 +755,7 @@ class PlateGirderBridge:
                     f"  Area   A  : {v(KEY_MP_GIRDER_SECTIONAL_AREA):.6f} m^2\n"
                     f"  I_z       : {v(KEY_MP_GIRDER_SECTIONAL_IZ):.6f} m^4\n"
                     f"  I_y       : {v(KEY_MP_GIRDER_SECTIONAL_IY):.6f} m^4\n"
-                    f"  I_t (J)   : {v(KEY_MP_GIRDER_TORSION_CONSTANT_IT):.6f} m^3\n"
+                    f"  I_t (J)   : {format_torsion_constant(v(KEY_MP_GIRDER_TORSION_CONSTANT_IT))} m^4\n"
                     f"{'-'*60}"
                 )
 
