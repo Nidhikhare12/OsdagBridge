@@ -1821,9 +1821,11 @@ class IRC22CapacityCalculator:
         results.chi_LT_stage1 = ltb_s1["chi_LT"]
         results.details["buckling_resistance_stage1"] = ltb_s1
 
-        # 6. Combined bending + shear
+        # 6. Combined bending + shear — Cl.603.3.3.3 compares against the
+        # governing design shear strength (web yielding vs shear buckling).
+        governing_vd = min(results.Vd_kN, results.Vcr_kN) if results.Vcr_kN > 0 else results.Vd_kN
         combined = self.compute_combined_bending_shear(
-            results.Md_kNm, Vu_kN, results.Vd_kN
+            results.Md_kNm, Vu_kN, governing_vd
         )
         results.Mdv_kNm = combined["Mdv_kNm"]
         results.beta_interaction = combined["beta"]
