@@ -571,22 +571,31 @@ class PlateGirderBridge:
         if not is_optimized:
             keys_to_convert.extend(_DIM_KEYS_NON_OPTIMIZED)
 
-        def _to_m(full_key: str) -> None:
+        thickness_keys = set(_DIM_KEYS_NON_OPTIMIZED)
+
+        def _to_m(full_key: str, min_mm: float) -> None:
             val = inp.get(full_key)
             if val is None:
                 return
             try:
-                inp[full_key] = float(val) / 1000.0
+                f_val = float(val)
             except (ValueError, TypeError):
-                pass  # leave non-numeric strings ("All") for _resolve_optimized_bounds_to_mm
+                return  # leave non-numeric strings ("All") for _resolve_optimized_bounds_to_mm
+            # Guard against converting an already-converted metre value again on
+            # consecutive design runs (#303). Plausible girder dimensions are
+            # > 20 mm; plate thicknesses are > 1 mm. Values already in metres
+            # (<= 20 m, <= 1 m) stay untouched.
+            if abs(f_val) > min_mm:
+                inp[full_key] = f_val / 1000.0
 
         for base_key in keys_to_convert:
+            min_mm = 1.0 if base_key in thickness_keys else 20.0
             # The legacy scalar (un-suffixed) key must be converted too: SteelSection
             # and other no-index consumers resolve it FIRST via resolve_girder_value,
             # so leaving it in mm yields a mm×1000 unit blow-up (negative web depth).
-            _to_m(base_key)
+            _to_m(base_key, min_mm)
             for gi in range(count):
-                _to_m(f"{base_key}.G{gi + 1}.M1")
+                _to_m(f"{base_key}.G{gi + 1}.M1", min_mm)
 
     def _run_stage(self, stage_num: str, func, *args, **kwargs):
         # Check for user cancel before entering each stage, then emit start/complete markers
